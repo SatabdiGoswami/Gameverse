@@ -1,0 +1,164 @@
+trigger:
+  batch: true
+  branches:
+    include: [main]
+  paths:
+    exclude: [deploy/k8s/kustomization.yaml]
+
+parameters:
+  - name: publishImages
+    type: boolean
+    default: false
+  - name: acrServiceConnection
+    type: string
+    default: gameverse-acr
+  - name: acrLoginServer
+    type: string
+    default: REPLACE_ACR.azurecr.io
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: Validate
+    jobs:
+      - job: BuildAndTest
+        steps:
+          - checkout: self
+          - task: UseDotNet@2
+            inputs:
+              packageType: sdk
+              version: 10.0.x
+          - task: NodeTool@0
+            inputs:
+              versionSpec: 26.x
+          - task: HelmInstaller@1
+            inputs:
+              helmVersionToInstall: 3.19.0
+          - bash: |
+              set -euo pipefail
+              az bicep build --file deploy/azure/main.bicep --outfile "$(Agent.TempDirectory)/gameverse-infra.json"
+              kubectl kustomize deploy/azure > "$(Agent.TempDirectory)/gameverse-k8s.yaml"
+              helm template traefik traefik --repo https://traefik.github.io/charts --version 43.2.0 \
+                --namespace traefik --values deploy/azure/traefik-values.yaml > "$(Agent.TempDirectory)/gameverse-ingress.yaml"
+            displayName: Compile Azure infrastructure and Kubernetes overlay
+          - pwsh: |
+              $errors = @()
+              Get-ChildItem scripts/*.ps1 | ForEach-Object {
+                $tokens = $null
+                $parseErrors = $null
+                [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+                $errors += $parseErrors
+              }
+              if ($errors.Count) { $errors | Format-List; exit 1 }
+              ./scripts/Test-AzureConfiguration.ps1
+              ./scripts/Test-AzureConfiguration.ps1 -Provider AzureRepos
+              ./scripts/Test-AzureBootstrap.ps1
+            displayName: Validate PowerShell deployment scripts
+          - bash: |
+              set -euo pipefail
+              password="$(openssl rand -hex 24)"
+              echo "##vso[task.setvariable variable=testPassword;issecret=true]$password"
+              docker run --detach --name gameverse-ci-db \
+                -e POSTGRES_USER=gameverse -e POSTGRES_PASSWORD="$password" \
+                -e POSTGRES_DB=gameverse -p 127.0.0.1:55432:5432 postgres:17-alpine
+              for attempt in $(seq 1 30); do
+                if docker exec gameverse-ci-db pg_isready -U gameverse; then exit 0; fi
+                sleep 2
+              done
+              exit 1
+            displayName: Start isolated PostgreSQL
+          - bash: |
+              set -euo pipefail
+              dotnet test -c Release --logger trx --results-directory TestResults
+              dotnet publish backend/GameVerse.Api -c Release --no-restore -o api-publish
+            displayName: Build and test API including persistence
+            env:
+              TEST_DATABASE: Host=127.0.0.1;Port=55432;Database=gameverse;Username=gameverse;Password=$(testPassword)
+          - bash: |
+              set -euo pipefail
+              npm ci
+              npm run lint
+              npm run build
+            workingDirectory: frontend
+            displayName: Lint, type-check and build frontend
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: '**/*.trx'
+              failTaskOnFailedTests: true
+          - bash: |
+              set -euo pipefail
+              export Jwt__Key="$(openssl rand -hex 32)"
+              export ASPNETCORE_URLS=http://127.0.0.1:5080
+              dotnet api-publish/GameVerse.Api.dll --migrate
+              dotnet api-publish/GameVerse.Api.dll --seed-demo
+              dotnet api-publish/GameVerse.Api.dll > api-test.log 2>&1 &
+              api_pid=$!
+              (cd frontend && npm run dev) > frontend-test.log 2>&1 &
+              web_pid=$!
+              trap 'kill "$api_pid" "$web_pid" 2>/dev/null || true' EXIT
+              for attempt in $(seq 1 40); do
+                if curl --fail --silent http://127.0.0.1:5080/ready && curl --fail --silent http://127.0.0.1:5173 > /dev/null; then break; fi
+                sleep 2
+              done
+              curl --fail http://127.0.0.1:5080/ready
+              cd frontend
+              npx playwright install --with-deps chromium
+              npm run test:e2e
+            displayName: Browser multiplayer, mobile and admin acceptance tests
+            env:
+              ConnectionStrings__GameVerse: Host=127.0.0.1;Port=55432;Database=gameverse;Username=gameverse;Password=$(testPassword)
+              E2E_DOTNET_CONFIGURATION: Release
+          - bash: docker rm --force gameverse-ci-db
+            condition: always()
+            displayName: Remove isolated CI database container
+          - publish: frontend/dist
+            artifact: frontend
+          - publish: api-publish
+            artifact: api
+  - stage: Publish
+    dependsOn: Validate
+    condition: and(succeeded(), eq('${{ parameters.publishImages }}', 'true'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: ImagesAndGitOps
+        steps:
+          - checkout: self
+            persistCredentials: true
+            fetchDepth: 0
+          - task: Docker@2
+            displayName: Publish API image
+            inputs:
+              command: buildAndPush
+              containerRegistry: ${{ parameters.acrServiceConnection }}
+              repository: gameverse-api
+              Dockerfile: backend/Dockerfile
+              buildContext: .
+              tags: $(Build.BuildId)
+          - task: Docker@2
+            displayName: Publish frontend image
+            inputs:
+              command: buildAndPush
+              containerRegistry: ${{ parameters.acrServiceConnection }}
+              repository: gameverse-frontend
+              Dockerfile: frontend/Dockerfile
+              buildContext: .
+              tags: $(Build.BuildId)
+          - bash: |
+              set -euo pipefail
+              test "$ACR_SERVER" != "REPLACE_ACR.azurecr.io"
+              sed -i "s|newName: .*gameverse-api|newName: $ACR_SERVER/gameverse-api|" deploy/k8s/kustomization.yaml
+              sed -i "s|newName: .*gameverse-frontend|newName: $ACR_SERVER/gameverse-frontend|" deploy/k8s/kustomization.yaml
+              sed -i "s|newTag: .*|newTag: \"$BUILD_ID\"|" deploy/k8s/kustomization.yaml
+              kubectl kustomize deploy/k8s > /dev/null
+              git config user.name "GameVerse Pipeline"
+              git config user.email "gameverse-pipeline@example.invalid"
+              git add deploy/k8s/kustomization.yaml
+              git commit -m "Deploy GameVerse build $BUILD_ID [skip ci]" -m "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
+              git pull --rebase origin main
+              git push origin HEAD:main
+            displayName: Commit immutable image tags for Argo CD
+            env:
+              ACR_SERVER: ${{ parameters.acrLoginServer }}
+              BUILD_ID: $(Build.BuildId)

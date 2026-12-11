@@ -1,0 +1,26 @@
+# Legacy ingress-nginx syntax reference only. New Azure deployments use
+# deploy/azure/ingress.yaml with the pinned Traefik controller.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gameverse
+  namespace: gameverse
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: ["gameverse.example.com"]
+      secretName: gameverse-tls
+  rules:
+    - host: gameverse.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 80

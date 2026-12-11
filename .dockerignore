@@ -1,0 +1,12 @@
+**/node_modules
+**/bin
+**/obj
+**/dist
+**/test-results
+**/playwright-report
+.git
+.env
+.env.*
+**/*.kubeconfig
+**/*.tfstate*
+!**/package-lock.json

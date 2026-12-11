@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/backend/">
+    <Project Path="backend/GameVerse.Api/GameVerse.Api.csproj" />
+    <Project Path="backend/GameVerse.Tests/GameVerse.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,205 @@
+name: GameVerse CI and Azure release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: [deploy/k8s/kustomization.yaml]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_images:
+        description: Publish images to ACR and update Argo CD after validation
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gameverse-${{ github.event_name == 'workflow_dispatch' && inputs.publish_images && 'release' || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        with:
+          version: v3.19.0
+      - name: Validate infrastructure templates
+        run: |
+          set -euo pipefail
+          az bicep build --file deploy/azure/main.bicep --outfile "$RUNNER_TEMP/gameverse-infra.json"
+          kubectl kustomize deploy/azure > "$RUNNER_TEMP/gameverse-k8s.yaml"
+          helm template traefik traefik --repo https://traefik.github.io/charts --version 43.2.0 \
+            --namespace traefik --values deploy/azure/traefik-values.yaml > "$RUNNER_TEMP/gameverse-ingress.yaml"
+      - name: Test deployment configuration scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $errors = @()
+          Get-ChildItem scripts/*.ps1 | ForEach-Object {
+            $tokens = $null
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+            $errors += $parseErrors
+          }
+          if ($errors.Count) { $errors | Format-List; exit 1 }
+          ./scripts/Test-AzureConfiguration.ps1
+          ./scripts/Test-AzureConfiguration.ps1 -Provider AzureRepos
+          ./scripts/Test-AzureBootstrap.ps1
+      - name: Start isolated PostgreSQL
+        run: |
+          set -euo pipefail
+          POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export POSTGRES_PASSWORD
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          connection="Host=127.0.0.1;Port=55432;Database=gameverse;Username=gameverse;Password=$POSTGRES_PASSWORD"
+          echo "TEST_DATABASE=$connection" >> "$GITHUB_ENV"
+          echo "ConnectionStrings__GameVerse=$connection" >> "$GITHUB_ENV"
+          docker run --detach --name gameverse-ci-db \
+            --env POSTGRES_PASSWORD --env POSTGRES_USER=gameverse --env POSTGRES_DB=gameverse \
+            --publish 127.0.0.1:55432:5432 postgres:17-alpine
+          for attempt in $(seq 1 30); do
+            if docker exec gameverse-ci-db pg_isready -U gameverse; then exit 0; fi
+            sleep 2
+          done
+          echo "::error::PostgreSQL did not become ready."
+          exit 1
+      - name: Build and test API including persistence
+        run: |
+          set -euo pipefail
+          dotnet test -c Release
+          dotnet publish backend/GameVerse.Api -c Release --no-restore -o api-publish
+      - name: Lint and build frontend
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run lint
+          npm run build
+      - name: Browser multiplayer, mobile and admin acceptance tests
+        env:
+          E2E_DOTNET_CONFIGURATION: Release
+        run: |
+          set -euo pipefail
+          Jwt__Key="$(openssl rand -hex 32)"
+          export Jwt__Key
+          echo "::add-mask::$Jwt__Key"
+          export ASPNETCORE_URLS=http://127.0.0.1:5080
+          dotnet api-publish/GameVerse.Api.dll --migrate
+          dotnet api-publish/GameVerse.Api.dll --seed-demo
+          dotnet api-publish/GameVerse.Api.dll > "$RUNNER_TEMP/api-test.log" 2>&1 &
+          api_pid=$!
+          (cd frontend && npm run dev -- --host 127.0.0.1) > "$RUNNER_TEMP/frontend-test.log" 2>&1 &
+          web_pid=$!
+          trap 'kill "$api_pid" "$web_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 40); do
+            if curl --fail --silent http://127.0.0.1:5080/ready && curl --fail --silent http://127.0.0.1:5173 > /dev/null; then break; fi
+            sleep 2
+          done
+          curl --fail http://127.0.0.1:5080/ready
+          curl --fail --silent http://127.0.0.1:5173 > /dev/null
+          cd frontend
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - name: Remove isolated database
+        if: always()
+        run: |
+          set -euo pipefail
+          if docker container inspect gameverse-ci-db > /dev/null 2>&1; then
+            docker rm --force gameverse-ci-db
+          fi
+
+  publish:
+    name: Publish Azure release
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_images && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: azure-production
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      ACR_SERVER: ${{ vars.ACR_LOGIN_SERVER }}
+      IMAGE_TAG: gh-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Check release configuration and source freshness
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$ACR_SERVER" =~ ^[a-z0-9]+\.azurecr\.io$ ]]
+          test -n "$AZURE_CLIENT_ID"
+          test -n "$AZURE_TENANT_ID"
+          test -n "$AZURE_SUBSCRIPTION_ID"
+          expected_repo="https://github.com/$GITHUB_REPOSITORY.git"
+          grep -Fqx "    repoURL: $expected_repo" deploy/argocd/application.yaml
+          grep -Fqx '    path: deploy/azure' deploy/argocd/application.yaml
+          for image in gameverse-api gameverse-frontend; do
+            grep -Fqx "    newName: $ACR_SERVER/$image" deploy/k8s/kustomization.yaml
+          done
+          if grep -R 'REPLACE_' deploy/azure/ingress.yaml deploy/azure/issuer.yaml; then
+            echo "::error::Configure your domain and certificate email before releasing."
+            exit 1
+          fi
+          remote_head="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [[ "$remote_head" != "$GITHUB_SHA" ]]; then
+            echo "::error::main changed after validation. Run a fresh release from current main."
+            exit 1
+          fi
+      - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Build and publish immutable images
+        run: |
+          set -euo pipefail
+          az acr login --name "${ACR_SERVER%.azurecr.io}"
+          docker build --tag "$ACR_SERVER/gameverse-api:$IMAGE_TAG" --file backend/Dockerfile .
+          docker build --tag "$ACR_SERVER/gameverse-frontend:$IMAGE_TAG" --file frontend/Dockerfile .
+          docker push "$ACR_SERVER/gameverse-api:$IMAGE_TAG"
+          docker push "$ACR_SERVER/gameverse-frontend:$IMAGE_TAG"
+      - name: Update GitOps image tags
+        run: |
+          set -euo pipefail
+          sed -i "s|newTag: .*|newTag: \"$IMAGE_TAG\"|" deploy/k8s/kustomization.yaml
+          kubectl kustomize deploy/azure > "$RUNNER_TEMP/gameverse-release.yaml"
+          if grep -q 'REPLACE_' "$RUNNER_TEMP/gameverse-release.yaml"; then
+            echo "::error::Rendered deployment still contains placeholders."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deploy/k8s/kustomization.yaml
+          git commit -m "Deploy GameVerse $IMAGE_TAG [skip ci]" \
+            -m "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
+          # Never rebase/force-push a release onto code that was not validated by this run.
+          git push origin HEAD:main
+          echo "Published image tag: \`$IMAGE_TAG\`. Argo CD must still reconcile and pass live checks." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,224 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using GameVerse.Api;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Npgsql;
+
+namespace GameVerse.Tests;
+
+public sealed class DatabaseFactAttribute : FactAttribute
+{
+    public DatabaseFactAttribute()
+    {
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TEST_DATABASE")))
+            Skip = "Set TEST_DATABASE to a PostgreSQL connection with CREATE DATABASE permission.";
+    }
+}
+
+public sealed class TestClock : TimeProvider
+{
+    // Align with database timestamp precision so a frozen clock truly has zero elapsed time.
+    private DateTimeOffset now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    public override DateTimeOffset GetUtcNow() => now;
+    public void Advance(int seconds) => now = now.AddSeconds(seconds);
+}
+
+public sealed class TestServer(string connection, TestClock clock) : WebApplicationFactory<Program>
+{
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseEnvironment("Testing");
+        builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:GameVerse"] = connection,
+            ["Jwt:Key"] = "integration-test-only-signing-key-not-for-deployment",
+            ["Logging:LogLevel:Default"] = "Warning"
+        }));
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<TimeProvider>();
+            services.AddSingleton<TimeProvider>(clock);
+            services.RemoveAll<IHostedService>();
+        });
+    }
+}
+
+public class MultiplayerTests
+{
+    private static async Task<HttpClient> Register(TestServer server, string name)
+    {
+        var client = server.CreateClient();
+        var response = await client.PostAsJsonAsync("/api/auth/register", new { username = name, email = $"{name}@example.test", password = "test-password-1234" });
+        response.EnsureSuccessStatusCode();
+        var session = await response.Content.ReadFromJsonAsync<JsonElement>();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", session.GetProperty("token").GetString());
+        return client;
+    }
+
+    [DatabaseFact]
+    public async Task Multiplayer_enforces_authority_deadlines_and_persists_across_server_restart()
+    {
+        await WithDatabase(async connection =>
+        {
+            var clock = new TestClock();
+            var server = new TestServer(connection, clock);
+            try
+            {
+                await Initialize(server);
+                using var host = await Register(server, "Host");
+                using var rival = await Register(server, "Rival");
+                using var outsider = await Register(server, "Outsider");
+                using var anonymous = server.CreateClient();
+                Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/history")).StatusCode);
+                Assert.Equal(HttpStatusCode.Forbidden, (await rival.GetAsync("/api/admin/questions")).StatusCode);
+                var created = await host.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 3, 15));
+                created.EnsureSuccessStatusCode();
+                var room = (await created.Content.ReadFromJsonAsync<RoomView>())!;
+                var path = $"/api/rooms/{room.Code}";
+                Assert.Null(room.Question);
+                Assert.Equal(HttpStatusCode.Forbidden, (await outsider.GetAsync(path)).StatusCode);
+                (await rival.PostAsync(path + "/join", null)).EnsureSuccessStatusCode();
+                Assert.Equal(HttpStatusCode.Forbidden, (await rival.PostAsync(path + "/start", null)).StatusCode);
+                (await host.PostAsync(path + "/start", null)).EnsureSuccessStatusCode();
+                room = (await host.GetFromJsonAsync<RoomView>(path))!;
+                Assert.Equal(2, room.Players.Count);
+                Assert.Null(room.Question!.CorrectIndex);
+                Assert.Null(room.Question.Explanation);
+                Assert.Equal(HttpStatusCode.Conflict, (await outsider.PostAsync(path + "/join", null)).StatusCode);
+                var savedRoom = await ReadStoredRoom(server, room.Code);
+                var snapshots = JsonSerializer.Deserialize<List<QuestionSnapshot>>(savedRoom.QuestionsJson)!;
+                var correct = snapshots[0].CorrectIndex;
+                var submissions = await Task.WhenAll(
+                    host.PostAsJsonAsync(path + "/answer", new AnswerRequest(0, correct)),
+                    host.PostAsJsonAsync(path + "/answer", new AnswerRequest(0, correct)));
+                Assert.Single(submissions, x => x.StatusCode == HttpStatusCode.OK);
+                Assert.Single(submissions, x => x.StatusCode == HttpStatusCode.Conflict);
+                Assert.All((await rival.GetFromJsonAsync<RoomView>(path))!.Players, x => Assert.Equal(0, x.Score));
+                clock.Advance(15);
+                Assert.Equal(HttpStatusCode.Conflict, (await rival.PostAsJsonAsync(path + "/answer", new AnswerRequest(0, correct))).StatusCode);
+                await server.Services.GetRequiredService<GameService>().Tick();
+                room = (await host.GetFromJsonAsync<RoomView>(path))!;
+                Assert.Equal("Reveal", room.Status);
+                Assert.Equal(correct, room.Question!.CorrectIndex);
+                Assert.Equal(1000, room.Players.Single(x => x.Username == "Host").Score);
+
+                // Recreate the entire host against the same database, retaining token and clock.
+                var bearer = host.DefaultRequestHeaders.Authorization;
+                await server.DisposeAsync();
+                server = new TestServer(connection, clock);
+                using var reconnected = server.CreateClient();
+                reconnected.DefaultRequestHeaders.Authorization = bearer;
+                room = (await reconnected.GetFromJsonAsync<RoomView>(path))!;
+                Assert.Equal("Reveal", room.Status);
+                Assert.Equal(1000, room.Players.Single(x => x.Username == "Host").Score);
+                Assert.Equal(correct, room.SelectedOption);
+                clock.Advance(4);
+                await server.Services.GetRequiredService<GameService>().Tick();
+                Assert.Equal(HttpStatusCode.Conflict, (await reconnected.PostAsJsonAsync(path + "/answer", new AnswerRequest(0, correct))).StatusCode);
+                for (var round = 1; round < 3; round++)
+                {
+                    (await reconnected.PostAsJsonAsync(path + "/answer", new AnswerRequest(round, snapshots[round].CorrectIndex))).EnsureSuccessStatusCode();
+                    clock.Advance(15);
+                    await server.Services.GetRequiredService<GameService>().Tick();
+                    clock.Advance(4);
+                    await server.Services.GetRequiredService<GameService>().Tick();
+                }
+                room = (await reconnected.GetFromJsonAsync<RoomView>(path))!;
+                Assert.Equal("Finished", room.Status);
+                Assert.Equal(3000, room.Players[0].Score);
+                var history = await reconnected.GetFromJsonAsync<JsonElement>("/api/history");
+                Assert.True(history[0].GetProperty("won").GetBoolean());
+                Assert.Equal(3000, history[0].GetProperty("score").GetInt32());
+                var leaders = await reconnected.GetFromJsonAsync<JsonElement>("/api/leaderboard?period=week");
+                Assert.Equal("Host", leaders[0].GetProperty("username").GetString());
+                Assert.Equal(1, leaders[0].GetProperty("wins").GetInt32());
+            }
+            finally { await server.DisposeAsync(); }
+        });
+    }
+
+    [DatabaseFact]
+    public async Task Admin_crud_validates_content_and_preserves_room_snapshots()
+    {
+        await WithDatabase(async connection =>
+        {
+            var clock = new TestClock();
+            await using var server = new TestServer(connection, clock);
+            await Initialize(server);
+            using var registered = await Register(server, "Admin");
+            await using (var db = await server.Services.GetRequiredService<IDbContextFactory<GameDb>>().CreateDbContextAsync())
+            {
+                var user = await db.Users.SingleAsync();
+                user.Role = "Admin";
+                await db.SaveChangesAsync();
+            }
+            using var admin = server.CreateClient();
+            var login = await admin.PostAsJsonAsync("/api/auth/login", new LoginRequest("admin@example.test", "test-password-1234"));
+            login.EnsureSuccessStatusCode();
+            var auth = await login.Content.ReadFromJsonAsync<JsonElement>();
+            admin.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth.GetProperty("token").GetString());
+            var categoryResult = await admin.PostAsJsonAsync("/api/admin/categories", new CategoryRequest("Test category", "Temporary test"));
+            categoryResult.EnsureSuccessStatusCode();
+            var categoryId = (await categoryResult.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
+            var invalid = new QuestionRequest(categoryId, "Invalid?", ["A", "A", "C", "D"], 0, "Easy", "");
+            Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/admin/questions", invalid)).StatusCode);
+            var question = invalid with { Text = "Which number is even?", Options = ["1", "2", "3", "5"], CorrectIndex = 1 };
+            var response = await admin.PostAsJsonAsync("/api/admin/questions", question);
+            response.EnsureSuccessStatusCode();
+            var questionId = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
+            Assert.Equal(HttpStatusCode.Conflict, (await admin.DeleteAsync($"/api/admin/categories/{categoryId}")).StatusCode);
+            (await admin.PutAsJsonAsync($"/api/admin/questions/{questionId}", question with { Explanation = "Two is divisible by two." })).EnsureSuccessStatusCode();
+            var created = await admin.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 3, 15));
+            created.EnsureSuccessStatusCode();
+            var room = (await created.Content.ReadFromJsonAsync<RoomView>())!;
+            var before = (await ReadStoredRoom(server, room.Code)).QuestionsJson;
+            (await admin.DeleteAsync($"/api/admin/questions/{questionId}")).EnsureSuccessStatusCode();
+            (await admin.DeleteAsync($"/api/admin/categories/{categoryId}")).EnsureSuccessStatusCode();
+            Assert.Equal(before, (await ReadStoredRoom(server, room.Code)).QuestionsJson);
+            (await admin.GetAsync("/api/admin/users")).EnsureSuccessStatusCode();
+            (await admin.GetAsync("/api/admin/stats")).EnsureSuccessStatusCode();
+            Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 2, 20))).StatusCode);
+        });
+    }
+
+    private static async Task Initialize(TestServer server)
+    {
+        await using var db = await server.Services.GetRequiredService<IDbContextFactory<GameDb>>().CreateDbContextAsync();
+        Assert.StartsWith("gameverse_test_", db.Database.GetDbConnection().Database);
+        await db.Database.MigrateAsync();
+        await DemoQuestions.Seed(db);
+    }
+
+    private static async Task<GameRoom> ReadStoredRoom(TestServer server, string code)
+    {
+        await using var db = await server.Services.GetRequiredService<IDbContextFactory<GameDb>>().CreateDbContextAsync();
+        return await db.Rooms.AsNoTracking().SingleAsync(x => x.Code == code);
+    }
+
+    private static async Task WithDatabase(Func<string, Task> test)
+    {
+        var name = $"gameverse_test_{Guid.NewGuid():N}";
+        var config = new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("TEST_DATABASE")!) { Database = "postgres", Pooling = false };
+        await using var control = new NpgsqlConnection(config.ConnectionString);
+        await control.OpenAsync();
+        await using (var create = new NpgsqlCommand($"CREATE DATABASE \"{name}\"", control)) await create.ExecuteNonQueryAsync();
+        try
+        {
+            config.Database = name;
+            await test(config.ConnectionString);
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP DATABASE \"{name}\" WITH (FORCE)", control);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+}

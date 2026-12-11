@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: gameverse
+resources:
+  - namespace.yaml
+  - config.yaml
+  - app.yaml
+  - migration.yaml
+images:
+  - name: gameverse-api
+    newName: REPLACE_ACR.azurecr.io/gameverse-api
+    newTag: REPLACE_BUILD_ID
+  - name: gameverse-frontend
+    newName: REPLACE_ACR.azurecr.io/gameverse-frontend
+    newTag: REPLACE_BUILD_ID

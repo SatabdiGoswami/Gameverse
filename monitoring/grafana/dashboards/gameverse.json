@@ -1,0 +1,17 @@
+{
+  "uid": "gameverse",
+  "title": "GameVerse - Arena Operations",
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    { "id": 1, "type": "stat", "title": "API available", "gridPos": { "x": 0, "y": 0, "w": 6, "h": 5 }, "datasource": { "type": "prometheus", "uid": "prometheus" }, "targets": [{ "expr": "up{job=\"gameverse-api\"}", "refId": "A" }] },
+    { "id": 2, "type": "stat", "title": "Games completed (process lifetime)", "gridPos": { "x": 6, "y": 0, "w": 6, "h": 5 }, "datasource": { "type": "prometheus", "uid": "prometheus" }, "targets": [{ "expr": "sum(gameverse_games_completed_total)", "refId": "A" }] },
+    { "id": 3, "type": "timeseries", "title": "HTTP requests / second", "gridPos": { "x": 0, "y": 5, "w": 12, "h": 8 }, "datasource": { "type": "prometheus", "uid": "prometheus" }, "targets": [{ "expr": "sum by(code) (rate(http_requests_received_total[5m]))", "legendFormat": "{{code}}", "refId": "A" }] },
+    { "id": 4, "type": "timeseries", "title": "HTTP p95 latency", "gridPos": { "x": 12, "y": 5, "w": 12, "h": 8 }, "datasource": { "type": "prometheus", "uid": "prometheus" }, "fieldConfig": { "defaults": { "unit": "s" } }, "targets": [{ "expr": "histogram_quantile(0.95, sum by(le) (rate(http_request_duration_seconds_bucket[5m])))", "refId": "A" }] },
+    { "id": 5, "type": "timeseries", "title": "API working set", "gridPos": { "x": 0, "y": 13, "w": 12, "h": 8 }, "datasource": { "type": "prometheus", "uid": "prometheus" }, "fieldConfig": { "defaults": { "unit": "bytes" } }, "targets": [{ "expr": "process_working_set_bytes", "refId": "A" }] },
+    { "id": 6, "type": "timeseries", "title": "API CPU cores used", "gridPos": { "x": 12, "y": 13, "w": 12, "h": 8 }, "datasource": { "type": "prometheus", "uid": "prometheus" }, "targets": [{ "expr": "rate(process_cpu_seconds_total[5m])", "refId": "A" }] },
+    { "id": 7, "type": "timeseries", "title": "Server errors / second", "gridPos": { "x": 12, "y": 0, "w": 12, "h": 5 }, "datasource": { "type": "prometheus", "uid": "prometheus" }, "targets": [{ "expr": "sum(rate(http_requests_received_total{code=~\"5..\"}[5m]))", "refId": "A" }] }
+  ]
+}
