@@ -4,6 +4,16 @@ A working full-stack trivia arena: React + TypeScript + Tailwind, ASP.NET Core 1
 SignalR, Entity Framework Core and PostgreSQL. This is a **separate project**;
 the original P5 reference-game materials in the parent folder are unchanged.
 
+## Play GameVerse
+
+**[Open GameVerse and play](http://localhost:8080)**
+
+On the computer hosting the running GameVerse stack, click the link and sign in
+or create an account. No terminal commands are needed while the stack is running.
+This is a **local-only link**, not a public deployment: opening it on another
+computer will not connect to this game. A shareable public play URL is not yet available.
+If the stack is stopped, follow the startup instructions below first.
+
 ## Included
 
 - Registration/login, hashed passwords, eight-hour JWT sessions and player profiles.
