@@ -31,7 +31,7 @@ public sealed class TestClock : TimeProvider
     public void Advance(int seconds) => now = now.AddSeconds(seconds);
 }
 
-public sealed class TestServer(string connection, TestClock clock) : WebApplicationFactory<Program>
+public sealed class TestServer(string connection, TestClock clock, bool demoHints = true) : WebApplicationFactory<Program>
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -40,6 +40,7 @@ public sealed class TestServer(string connection, TestClock clock) : WebApplicat
         {
             ["ConnectionStrings:GameVerse"] = connection,
             ["Jwt:Key"] = "integration-test-only-signing-key-not-for-deployment",
+            ["Hints:EnableDemoModes"] = demoHints.ToString(),
             ["Logging:LogLevel:Default"] = "Warning"
         }));
         builder.ConfigureServices(services =>
@@ -53,6 +54,118 @@ public sealed class TestServer(string connection, TestClock clock) : WebApplicat
 
 public class MultiplayerTests
 {
+    [DatabaseFact]
+    public async Task Hints_use_stored_state_are_equal_for_players_and_never_mutate_the_game()
+    {
+        await WithDatabase(async connection =>
+        {
+            var clock = new TestClock();
+            await using var server = new TestServer(connection, clock);
+            await Initialize(server);
+            using var host = await Register(server, "HintHost");
+            using var rival = await Register(server, "HintRival");
+            using var outsider = await Register(server, "HintOutsider");
+            var created = await host.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 3, 20));
+            created.EnsureSuccessStatusCode();
+            var room = (await created.Content.ReadFromJsonAsync<RoomView>())!;
+            var path = $"/api/rooms/{room.Code}";
+            (await rival.PostAsync(path + "/join", null)).EnsureSuccessStatusCode();
+            Assert.Equal(HttpStatusCode.Conflict, (await host.PostAsJsonAsync(path + "/hint", new { round = 0 })).StatusCode);
+            (await host.PostAsync(path + "/start", null)).EnsureSuccessStatusCode();
+            var before = await StoredState(server);
+            var snapshots = JsonSerializer.Deserialize<List<QuestionSnapshot>>((await ReadStoredRoom(server, room.Code)).QuestionsJson)!;
+            string? text = null;
+            foreach (var mode in new[] { "success", "validation", "timeout" })
+            {
+                foreach (var client in new[] { host, rival })
+                {
+                    var response = await client.PostAsJsonAsync(path + "/hint", new { round = 0, mode });
+                    response.EnsureSuccessStatusCode();
+                    var hint = await response.Content.ReadFromJsonAsync<JsonElement>();
+                    Assert.Equal(0, hint.GetProperty("round").GetInt32());
+                    var excluded = hint.GetProperty("excludedOption").GetInt32();
+                    Assert.InRange(excluded, 0, 3);
+                    Assert.NotEqual(snapshots[0].CorrectIndex, excluded);
+                    Assert.Equal(mode != "success", hint.GetProperty("fallback").GetBoolean());
+                    Assert.Equal(response.Headers.GetValues("X-Request-Id").Single(), hint.GetProperty("requestId").GetString());
+                    text ??= hint.GetProperty("text").GetString();
+                    Assert.Equal(text, hint.GetProperty("text").GetString());
+                    Assert.Equal(before, await StoredState(server));
+                }
+            }
+            Assert.Equal(HttpStatusCode.Forbidden, (await outsider.PostAsJsonAsync(path + "/hint", new { round = 0 })).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await host.PostAsJsonAsync(path + "/hint", new { round = 0, mode = "unknown" })).StatusCode);
+            Assert.Equal(HttpStatusCode.Conflict, (await host.PostAsJsonAsync(path + "/hint", new { round = 1 })).StatusCode);
+            (await host.PostAsJsonAsync(path + "/answer", new AnswerRequest(0, 0))).EnsureSuccessStatusCode();
+            var locked = await StoredState(server);
+            Assert.Equal(HttpStatusCode.Conflict, (await host.PostAsJsonAsync(path + "/hint", new { round = 0 })).StatusCode);
+            clock.Advance(20);
+            Assert.Equal(HttpStatusCode.Conflict, (await rival.PostAsJsonAsync(path + "/hint", new { round = 0 })).StatusCode);
+            Assert.Equal(locked, await StoredState(server));
+        });
+    }
+
+    [DatabaseFact]
+    public async Task Hint_fault_simulation_is_disabled_unless_explicitly_enabled()
+    {
+        await WithDatabase(async connection =>
+        {
+            await using var server = new TestServer(connection, new TestClock(), demoHints: false);
+            await Initialize(server);
+            using var host = await Register(server, "ProductionHost");
+            var created = await host.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 3, 20));
+            created.EnsureSuccessStatusCode();
+            var room = (await created.Content.ReadFromJsonAsync<RoomView>())!;
+            var path = $"/api/rooms/{room.Code}";
+            (await host.PostAsync(path + "/start", null)).EnsureSuccessStatusCode();
+            Assert.Equal(HttpStatusCode.Forbidden, (await host.PostAsJsonAsync(path + "/hint", new { round = 0, mode = "timeout" })).StatusCode);
+            (await host.PostAsJsonAsync(path + "/hint", new { round = 0 })).EnsureSuccessStatusCode();
+        });
+    }
+
+    [DatabaseFact]
+    public async Task Rejected_answers_preserve_database_state_and_return_a_traceable_request_id()
+    {
+        await WithDatabase(async connection =>
+        {
+            var clock = new TestClock();
+            await using var server = new TestServer(connection, clock);
+            await Initialize(server);
+            using var host = await Register(server, "RejectionHost");
+            var created = await host.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 3, 20));
+            created.EnsureSuccessStatusCode();
+            var room = (await created.Content.ReadFromJsonAsync<RoomView>())!;
+            var path = $"/api/rooms/{room.Code}";
+            (await host.PostAsync(path + "/start", null)).EnsureSuccessStatusCode();
+            async Task Reject(AnswerRequest request, HttpStatusCode status)
+            {
+                var before = await StoredState(server);
+                var response = await host.PostAsJsonAsync(path + "/answer", request);
+                Assert.Equal(status, response.StatusCode);
+                var error = await response.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(response.Headers.GetValues("X-Request-Id").Single(), error.GetProperty("requestId").GetString());
+                Assert.False(string.IsNullOrWhiteSpace(error.GetProperty("detail").GetString()));
+                Assert.Equal(before, await StoredState(server));
+            }
+            await Reject(new AnswerRequest(0, 4), HttpStatusCode.BadRequest);
+            (await host.PostAsJsonAsync(path + "/answer", new AnswerRequest(0, 0))).EnsureSuccessStatusCode();
+            await Reject(new AnswerRequest(0, 1), HttpStatusCode.Conflict);
+            clock.Advance(20);
+            await Reject(new AnswerRequest(0, 2), HttpStatusCode.Conflict);
+        });
+    }
+
+    private static async Task<string> StoredState(TestServer server)
+    {
+        await using var db = await server.Services.GetRequiredService<IDbContextFactory<GameDb>>().CreateDbContextAsync();
+        return JsonSerializer.Serialize(new
+        {
+            rooms = await db.Rooms.AsNoTracking().OrderBy(x => x.Id).ToListAsync(),
+            players = await db.Players.AsNoTracking().OrderBy(x => x.UserId).Select(x => new { x.RoomId, x.UserId, x.Score }).ToListAsync(),
+            answers = await db.Submissions.AsNoTracking().OrderBy(x => x.UserId).ThenBy(x => x.Round).ToListAsync()
+        });
+    }
+
     private static async Task<HttpClient> Register(TestServer server, string name)
     {
         var client = server.CreateClient();
