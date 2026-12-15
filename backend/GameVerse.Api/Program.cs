@@ -5,8 +5,19 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Prometheus;
+using Serilog;
+using Serilog.Formatting.Compact;
 
 var builder = WebApplication.CreateBuilder(args);
+if (builder.Configuration["Logging:FileDirectory"] is { Length: > 0 } logDirectory)
+{
+    builder.Services.AddSerilog((_, logger) => logger.ReadFrom.Configuration(builder.Configuration)
+        .MinimumLevel.Override("Microsoft", Serilog.Events.LogEventLevel.Warning)
+        .WriteTo.Console()
+        .WriteTo.File(new CompactJsonFormatter(), Path.Combine(logDirectory, "api-.json"),
+            rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7,
+            fileSizeLimitBytes: 10 * 1024 * 1024, rollOnFileSizeLimit: true));
+}
 builder.Services.AddDbContextFactory<GameDb>((services, options) => options.UseNpgsql(
     services.GetRequiredService<IConfiguration>().GetConnectionString("GameVerse")
         ?? throw new InvalidOperationException("Set ConnectionStrings__GameVerse to your PostgreSQL connection string.")));
@@ -55,6 +66,7 @@ builder.Services.AddAuthorization();
 builder.Services.AddSignalR(options => options.MaximumReceiveMessageSize = 4096);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<GameService>();
+builder.Services.AddSingleton<IHintService, HintService>();
 builder.Services.AddHostedService<GameTicker>();
 builder.Services.AddRateLimiter(options =>
 {

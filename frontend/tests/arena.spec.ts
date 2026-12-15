@@ -25,6 +25,13 @@ test('two real players complete a synchronized battle, reload and revisit result
   const hostName = `e2e_host_${suffix}`;
   const rivalName = `e2e_rival_${suffix}`;
   try {
+    await host.addInitScript(() => {
+      const start = OscillatorNode.prototype.start;
+      OscillatorNode.prototype.start = function (when?: number) {
+        document.documentElement.dataset.audioCues = String(Number(document.documentElement.dataset.audioCues || 0) + 1);
+        start.call(this, when);
+      };
+    });
     await register(host, hostName);
     await register(rival, rivalName);
     await host.getByRole('button', { name: 'Create a room', exact: true }).click();
@@ -39,17 +46,32 @@ test('two real players complete a synchronized battle, reload and revisit result
     await expect(rival.getByText('Waiting for the host to start...')).toBeVisible();
     await expect(host.getByText('Live connection', { exact: true })).toBeVisible();
     await expect(rival.getByText('Live connection', { exact: true })).toBeVisible();
+    await host.getByRole('button', { name: 'Enable sound', exact: true }).click();
+    await expect(host.getByRole('button', { name: 'Mute sound', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(() => host.evaluate(() => Number(document.documentElement.dataset.audioCues))).toBeGreaterThan(0);
     await host.getByRole('button', { name: 'Start battle', exact: true }).click();
     for (let round = 1; round <= 3; round++) {
       await expect(host.getByText(`ROUND ${round} / 3`, { exact: true })).toBeVisible();
       await expect(rival.getByText(`ROUND ${round} / 3`, { exact: true })).toBeVisible();
       await expect(host.locator('.answer-option').first()).toBeEnabled();
       await expect(rival.locator('.question-text')).toHaveText(await host.locator('.question-text').innerText());
+      let mutedCues: string | undefined;
+      if (round === 1) {
+        await host.getByRole('button', { name: 'Get hint', exact: true }).click();
+        await rival.getByRole('button', { name: 'Get hint', exact: true }).click();
+        await expect(host.locator('.hint-result')).toBeVisible();
+        await expect(rival.locator('.hint-result strong')).toHaveText(await host.locator('.hint-result strong').innerText());
+        await host.getByRole('button', { name: 'Mute sound', exact: true }).click();
+        await expect(host.getByRole('button', { name: 'Enable sound', exact: true })).toHaveAttribute('aria-pressed', 'false');
+        mutedCues = await host.evaluate(() => document.documentElement.dataset.audioCues);
+      }
       await host.locator('.answer-option').first().click();
       await rival.locator('.answer-option').nth(1).click();
       await expect(host.getByText('Answer locked in.', { exact: true })).toBeVisible();
       await expect(host.locator('.answer-option').first()).toBeDisabled();
+      await expect(host.getByRole('button', { name: 'Get hint', exact: true })).toBeDisabled();
       if (round === 1) {
+        expect(await host.evaluate(() => document.documentElement.dataset.audioCues)).toBe(mutedCues);
         await host.reload();
         await host.getByRole('button', { name: 'My game history', exact: true }).click();
         await host.getByRole('button', { name: 'Rejoin', exact: true }).click();
@@ -80,7 +102,27 @@ test('mobile categories, accessible navigation and validation work without horiz
   await page.getByLabel('Email address').fill('nobody@example.test');
   await page.getByLabel('Password', { exact: true }).fill('wrong-password');
   await page.getByRole('dialog').getByRole('button', { name: 'Sign in', exact: true }).click();
-  await expect(page.getByRole('alert')).toHaveText('Invalid email or password.');
+  await expect(page.getByRole('alert')).toContainText('Invalid email or password.');
+  await expect(page.getByRole('alert')).toContainText('Request ID:');
+});
+
+test('simulated hint failures are labelled and recover without locking an answer', async ({ page }) => {
+  await register(page, `e2e_hints_${Date.now().toString(36)}`);
+  await page.getByRole('button', { name: 'Create a room', exact: true }).click();
+  await page.getByLabel('Questions', { exact: true }).selectOption('3');
+  await page.getByLabel('Time per question').selectOption('20');
+  await page.getByRole('button', { name: 'Create room', exact: true }).click();
+  await page.getByRole('button', { name: 'Start solo practice', exact: true }).click();
+  await expect(page.getByLabel('Hint demonstration')).toBeVisible();
+  for (const mode of ['validation', 'timeout']) {
+    await page.getByLabel('Hint demonstration').selectOption(mode);
+    await page.getByRole('button', { name: 'Get hint', exact: true }).click();
+    await expect(page.locator('.hint-result')).toContainText('using a validated local fallback');
+    await expect(page.locator('.hint-result')).toContainText('Request ID:');
+    await expect(page.locator('.answer-option').first()).toBeEnabled();
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
 });
 
 test('administrator can manage categories and questions from the studio', async ({ page }) => {

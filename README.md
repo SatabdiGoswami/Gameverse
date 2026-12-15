@@ -20,6 +20,13 @@ the original P5 reference-game materials in the parent folder are unchanged.
   Key Vault and automated HTTPS. Start with [Deployment and operations](DEPLOYMENT.md).
 - Prometheus metrics and a provisioned seven-panel Grafana dashboard.
 - Scoring, PostgreSQL integration and Chromium browser acceptance tests.
+- Equal, read-only simulated hints for all players, including validated timeout fallback.
+- Opt-in original synthesized audio cues, mute, and visible error request IDs.
+- Local Loki/Alloy log tracing and verified image rollback with retained storage.
+
+For the presentation, start with [handover.md](handover.md) and the
+[evidence index](evidence-index.md). They distinguish verified local behavior
+from human review, adapter acceptance and cloud evidence still required.
 
 ## Quick start (Windows PowerShell)
 
@@ -45,6 +52,7 @@ omit `--seed-demo`; it intentionally refuses to overwrite existing content.
 | API metrics | http://localhost:5080/metrics |
 | Prometheus | http://localhost:9090 |
 | Grafana | http://localhost:3000 |
+| Loki (local diagnostic API) | http://localhost:3100 |
 | PostgreSQL | localhost:55432 |
 
 Grafana uses username `admin` and the generated `GRAFANA_PASSWORD` in the ignored
@@ -121,7 +129,7 @@ dotnet run --project backend\GameVerse.Api --no-launch-profile -- --promote-admi
 ## Tests
 
 ```powershell
-# Six scoring cases + two PostgreSQL integration workflows
+# Six scoring cases + five PostgreSQL integration workflows
 . .\scripts\Use-LocalEnvironment.ps1
 $env:TEST_DATABASE = $env:ConnectionStrings__GameVerse
 dotnet test --logger trx
@@ -151,6 +159,11 @@ tests leave synthetic players/history in the selected **development** database;
 do not point them at a shared production environment. An empty demo installation
 has four categories; the mobile test intentionally checks that fixture.
 
+The browser suite also tests equal hints, fault-mode messages, audio generation
+and mute. Compose enables hint demonstration modes locally. For native browser
+testing, set `$env:Hints__EnableDemoModes = 'true'` **before starting the API**.
+Fault simulation is disabled by default outside this local setup.
+
 ### Actual container recovery check
 
 With Compose running and demo questions available:
@@ -162,6 +175,28 @@ With Compose running and demo questions available:
 This registers a temporary player, starts a room, locks an answer, restarts only the
 GameVerse API container and checks the same JWT, room membership and answer. It
 cleans up its own synthetic player/room afterward.
+
+With the monitoring profile running, prove hint modes, unchanged stored state and
+request-ID tracing through the real Grafana Loki data source:
+
+```powershell
+.\scripts\Test-Assessment.ps1
+```
+
+For an actual application-image rollback, first retain and verify an older image
+before building the candidate. The two images must be different and schema-compatible:
+
+```powershell
+docker tag gameverse-api:local gameverse-api:assessment-baseline
+# Build/start the updated candidate, then:
+.\scripts\Test-ImageRollback.ps1 -KnownGoodImage gameverse-api:assessment-baseline
+```
+
+This finishes a synthetic game, compares its persisted room/players/answers after
+rollback, checks the browser proxy, then restores the candidate even on failure.
+It never restores a database backup, runs migrations, or deletes volumes.
+NGINX refreshes API DNS after container replacements. Do not run recovery checks
+against other people's active games.
 
 To stop the stack without deleting data:
 
@@ -276,6 +311,26 @@ Expected errors return `{detail, requestId}`; request IDs are also in the
 `X-Request-Id` response header and warning logs. Authentication challenges and
 framework binding errors can use standard HTTP error bodies.
 
+### Simulated hints and sound
+
+`POST /api/rooms/{code}/hint` accepts `{round, mode}`. `mode` defaults to `success`.
+The service reads the room's immutable PostgreSQL question snapshot, checks
+membership, current round, deadline and answer lock, and deterministically rules
+out one wrong option. Every player receives the same clue; repeats never remove
+additional choices. Requests do not mutate answers, scores or timers.
+
+`validation` simulates an invalid provider result; `timeout` exercises a real
+300 ms cancellation boundary. Both return the same safe clue with `fallback: true`
+and a request ID. They require `Hints__EnableDemoModes=true`; normal success mode
+does not. `GET /api/rooms/hint-capabilities` exposes this flag to signed-in players.
+The deadline/answer lock is rechecked after provider processing. No external AI
+service is called. See [hints.http](hints.http) for requests.
+
+In the arena, select **Enable sound** to hear original Web Audio cues for round
+start, answer lock, time warning, correct/incorrect reveal and completion.
+**Mute sound** suspends audio. Visual feedback remains available, and sound
+starts off on a fresh arena mount to respect browser autoplay and user choice.
+
 ## Deployment and boundaries
 
 See [DEPLOYMENT.md](DEPLOYMENT.md) for CI, ACR, Kubernetes, Argo CD and monitoring setup.
@@ -297,6 +352,8 @@ hardening**:
   but does not multiply points. Daily challenges, badges and matchmaking are future
   features, not nonfunctional UI placeholders.
 - Metrics are process lifetime counters; durable game results live in PostgreSQL.
-- P5 alternative-game approval was confirmed by you. This does not implement the
-  reference game's movement/hint endpoints or certify assessment equivalence.
-  Agree the acceptance criteria and any adapter with your facilitator.
+- The project owner confirmed on 15 December 2026 that a facilitator-prepared
+  adapter was agreed and is available. The adapter itself has not been supplied
+  in this repository or exercised by these checks. GameVerse has its own trivia
+  hint endpoint, not the reference game's movement API. Facilitator verification
+  remains required; local checks do not certify assessment equivalence.

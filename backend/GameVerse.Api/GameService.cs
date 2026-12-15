@@ -44,6 +44,26 @@ public sealed class GameService(IDbContextFactory<GameDb> factory, IHubContext<G
         finally { gate.Release(); }
     }
 
+    public async Task<HintState> ReadHintState(string code, Guid userId, int round, CancellationToken cancellationToken)
+    {
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            await using var db = await factory.CreateDbContextAsync(cancellationToken);
+            var room = await Loaded(db).AsNoTracking().SingleOrDefaultAsync(x => x.Code == code.ToUpperInvariant(), cancellationToken)
+                ?? throw new GameException("Room not found. Check the six-character code.", 404);
+            RequireMember(room, userId);
+            if (room.Status != "Question" || room.CurrentRound != round || clock.GetUtcNow() >= room.Deadline)
+                throw new GameException("Hints are only available during the current question.", 409);
+            if (room.Submissions.Any(x => x.UserId == userId && x.Round == round))
+                throw new GameException("Your answer is locked; hints are no longer available.", 409);
+            var question = Questions(room)[round];
+            // Stable for every member and repeat request: never eliminate additional choices.
+            return new HintState(round, Enumerable.Range(0, 4).First(x => x != question.CorrectIndex));
+        }
+        finally { gate.Release(); }
+    }
+
     public async Task<RoomView> Create(CreateRoomRequest request, Guid userId)
     {
         if (request.QuestionCount is not (3 or 5 or 10) || request.SecondsPerQuestion is not (15 or 20))

@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { HubConnectionBuilder, LogLevel } from '@microsoft/signalr';
 import { ArrowLeft, Check, Clock3, Copy, Crown, Medal, Play, Swords, Trophy, Users, Wifi, WifiOff } from 'lucide-react';
 import { api, errorMessage } from './api';
-import type { Room, Session } from './api';
+import type { Hint, Room, Session } from './api';
+import { useArenaAudio } from './useArenaAudio';
 
 export function Arena({ initial, session, exit }: { initial: Room; session: Session; exit: () => void }) {
   const [room, setRoom] = useState(initial);
@@ -10,9 +11,21 @@ export function Arena({ initial, session, exit }: { initial: Room; session: Sess
   const [connected, setConnected] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [hint, setHint] = useState<Hint | null>(null);
+  const [hintBusy, setHintBusy] = useState(false);
+  const [hintMode, setHintMode] = useState('success');
+  const [demoModes, setDemoModes] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [offset, setOffset] = useState(() => Date.parse(initial.serverTime) - now);
   const lastServerTime = useRef(Date.parse(initial.serverTime));
+
+  useEffect(() => {
+    let active = true;
+    void api<{ demoModes: boolean }>('/rooms/hint-capabilities', session.token)
+      .then(result => { if (active) setDemoModes(result.demoModes); })
+      .catch(e => { if (active) setError(errorMessage(e)); });
+    return () => { active = false; };
+  }, [session.token]);
 
   function accept(next: Room) {
     if (Date.parse(next.serverTime) < lastServerTime.current) return;
@@ -60,10 +73,21 @@ export function Arena({ initial, session, exit }: { initial: Room; session: Sess
   }
 
   const remaining = room.deadline ? Math.max(0, Math.ceil((Date.parse(room.deadline) - now - offset) / 1000)) : 0;
+  const audio = useArenaAudio(room, remaining);
   const winners = room.players.filter(x => x.score === room.players[0]?.score);
   const me = room.players.find(x => x.userId === session.user.id);
   const answered = room.selectedOption !== null;
+  async function requestHint() {
+    setHintBusy(true); setError(''); setHint(null);
+    try {
+      setHint(await api<Hint>(`/rooms/${room.code}/hint`, session.token, 'POST', { round: room.round, mode: hintMode }));
+    } catch (e) { setError(errorMessage(e)); }
+    finally { setHintBusy(false); }
+  }
+
   return <div className="arena-page">
+    <div className="arena-tools"><button className="text-button" aria-pressed={audio.enabled} onClick={() => void audio.toggle()}>{audio.enabled ? 'Mute sound' : 'Enable sound'}</button><small>Original synthesized game cues. Sound starts off.</small></div>
+    {audio.error && <div className="error-banner" role="alert">{audio.error}</div>}
     <div className="arena-topline"><button className="text-button" onClick={exit}><ArrowLeft size={16} /> Back to arena</button><span className={`connection-pill ${connected ? '' : 'offline'}`}>{connected ? <Wifi size={14} /> : <WifiOff size={14} />}{connected ? 'Live connection' : 'Polling every 2s - reconnecting'}</span></div>
     {error && <div className="error-banner" role="alert">{error}<button onClick={() => setError('')}>Dismiss</button></div>}
     <div className="arena-layout"><section className="panel game-panel">
@@ -73,6 +97,16 @@ export function Arena({ initial, session, exit }: { initial: Room; session: Sess
         <div className="question-topline"><span className="hero-badge">ROUND {room.round + 1} / {room.totalRounds}</span><span className="subtle-tag">{room.question.difficulty}</span><span className={`timer ${remaining <= 5 ? 'urgent' : ''}`}><Clock3 size={19} />{remaining}s</span></div>
         <div className="timer-track"><div style={{ width: `${Math.min(100, remaining / (room.status === 'Reveal' ? 4 : room.secondsPerQuestion) * 100)}%` }} /></div>
         <p className="question-category">{room.categoryName}</p><h2 className="question-text">{room.question.text}</h2>
+        {room.status === 'Question' && <div className="hint-panel">
+          <div className="arena-tools"><button className="button secondary small-button" disabled={hintBusy || answered || remaining <= 0} onClick={() => void requestHint()}>{hintBusy ? 'Getting hint...' : 'Get hint'}</button>
+            {demoModes && <label>Hint demonstration <select aria-label="Hint demonstration" value={hintMode} onChange={e => setHintMode(e.target.value)} disabled={hintBusy}>
+              <option value="success">Success</option><option value="validation">Invalid provider output</option><option value="timeout">Provider timeout</option>
+            </select></label>}</div>
+          <small>Simulated hints use stored game state. Everyone gets the same clue; the timer keeps running.</small>
+          {hint?.round === room.round && !answered && remaining > 0 && <div role="status" className="hint-result">
+            <strong>{hint.text}</strong><p>{hint.fallback ? `${hint.mode === 'timeout' ? 'Provider timed out' : 'Provider output rejected'} - using a validated local fallback.` : 'Simulated provider - not a live AI model.'}</p><small>Request ID: {hint.requestId}</small>
+          </div>}
+        </div>}
         <div className="answer-grid">{room.question.options.map((option, i) => <button key={i} className={`answer-option ${room.selectedOption === i ? 'chosen' : ''} ${room.question?.correctIndex === i ? 'correct' : ''} ${room.status === 'Reveal' && room.selectedOption === i && room.question?.correctIndex !== i ? 'incorrect' : ''}`} disabled={busy || answered || room.status !== 'Question' || remaining <= 0} onClick={() => void action('answer', { round: room.round, optionIndex: i })}><span className="answer-letter">{'ABCD'[i]}</span><span>{option}</span>{room.question?.correctIndex === i && <Check size={19} />}</button>)}</div>
         <div className="answer-status" role="status">{room.status === 'Reveal' ? <><strong>{answered ? room.selectedOption === room.question.correctIndex ? 'Nailed it!' : 'A new fact for your next battle.' : "Time's up!"}</strong><p>{room.question.explanation}</p><small>{room.round + 1 === room.totalRounds ? 'Results' : 'Next question'} in {remaining}s</small></> : answered ? <><Check size={21} /><strong>Answer locked in.</strong><p>Keep your eyes on the leaderboard. Results are coming.</p></> : remaining === 0 ? 'Waiting for the server to reveal the answer...' : <p>Choose wisely. Answer quickly. You can only submit once.</p>}</div>
       </>}

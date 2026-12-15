@@ -99,6 +99,7 @@ jobs:
       - name: Browser multiplayer, mobile and admin acceptance tests
         env:
           E2E_DOTNET_CONFIGURATION: Release
+          Hints__EnableDemoModes: "true"
         run: |
           set -euo pipefail
           Jwt__Key="$(openssl rand -hex 32)"

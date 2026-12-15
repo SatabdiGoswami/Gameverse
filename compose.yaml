@@ -17,7 +17,7 @@ services:
       retries: 20
     restart: unless-stopped
   migrate:
-    image: gameverse-api:local
+    image: ${GAMEVERSE_API_IMAGE:-gameverse-api:local}
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -29,7 +29,7 @@ services:
         condition: service_healthy
     restart: "no"
   api:
-    image: gameverse-api:local
+    image: ${GAMEVERSE_API_IMAGE:-gameverse-api:local}
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -39,12 +39,25 @@ services:
       Jwt__Key: ${JWT_KEY:?Generate JWT_KEY in .env}
       Logging__LogLevel__Microsoft.AspNetCore: Warning
       Logging__LogLevel__Microsoft.EntityFrameworkCore: Warning
+      Logging__FileDirectory: /app/logs
+      Hints__EnableDemoModes: "true"
+    volumes:
+      - api-logs:/app/logs
     ports:
       - "127.0.0.1:${API_PORT:-5080}:8080"
     depends_on:
+      log-init:
+        condition: service_completed_successfully
       migrate:
         condition: service_completed_successfully
     restart: unless-stopped
+  log-init:
+    image: ${GAMEVERSE_API_IMAGE:-gameverse-api:local}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "chown $$APP_UID:$$APP_UID /logs"]
+    volumes:
+      - api-logs:/logs
+    restart: "no"
   frontend:
     build:
       context: .
@@ -78,8 +91,33 @@ services:
       - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
+      - loki
+    restart: unless-stopped
+  loki:
+    image: grafana/loki:3.5.0
+    profiles: ["monitoring"]
+    command: ["-config.file=/etc/loki/config.yaml"]
+    volumes:
+      - ./monitoring/loki.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+    ports:
+      - "127.0.0.1:3100:3100"
+    restart: unless-stopped
+  alloy:
+    image: grafana/alloy:v1.12.2
+    profiles: ["monitoring"]
+    command: ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+    volumes:
+      - ./monitoring/config.alloy:/etc/alloy/config.alloy:ro
+      - api-logs:/var/log/gameverse:ro
+      - alloy-data:/var/lib/alloy/data
+    depends_on:
+      - loki
     restart: unless-stopped
 volumes:
   postgres-data:
   prometheus-data:
   grafana-data:
+  api-logs:
+  loki-data:
+  alloy-data:

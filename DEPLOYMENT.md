@@ -1,5 +1,40 @@
 # Deployment and operations
 
+## Local presentation monitoring and recovery
+
+The Compose `monitoring` profile now includes Loki and Alloy as well as
+Prometheus and Grafana. The API writes bounded rolling structured logs to its
+dedicated volume (seven files, at most 10 MB each); Alloy mounts only that log
+volume read-only, not the Docker socket. Loki retains logs for seven days.
+The root-only `log-init` job sets ownership of this dedicated volume for the
+non-root API; it does not mount host directories.
+
+In Grafana, open **Explore**, select **GameVerse logs**, and query:
+
+```logql
+{service_name="gameverse-api"} |= "PASTE_REQUEST_ID"
+```
+
+Use the request ID from an error banner or hint response. Do not project browser
+storage, authorization headers, connection strings or the local `.env` file.
+`scripts\Test-Assessment.ps1` verifies this path through Grafana, not just Loki.
+
+Loki is unauthenticated and bound to loopback for this local demonstration only.
+Do not expose its port publicly. Cloud log collection is not provisioned by this
+change. Hint fault injection is enabled in local Compose only; it is off by
+default in the API and should remain off for ordinary public play.
+
+`scripts\Test-ImageRollback.ps1 -KnownGoodImage <verified-local-image>` replaces
+only the API with the selected image, verifies retained completed-game data and
+browser access, and returns to the candidate. It takes about a minute to complete
+its fixture game before replacing containers. An image rollback is not a database
+restore: it requires a compatible schema. There is no destructive schema migration
+in this release. Database backup/restore must be planned and tested separately.
+
+The frontend uses NGINX's container-local DNS resolver and a shared upstream zone,
+so API container IP changes are picked up without restarting the frontend.
+See [handover.md](handover.md) and [evidence-index.md](evidence-index.md).
+
 ## What is ready vs. what needs your environment
 
 Ready for configuration: application Dockerfiles, persistent local Compose stack,

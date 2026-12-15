@@ -1,0 +1,35 @@
+@baseUrl = http://localhost:5080
+@token = replace-with-your-local-session-token
+@room = REPLACE
+
+### Requires a room member who has not answered round zero
+POST {{baseUrl}}/api/rooms/{{room}}/hint
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"round":0,"mode":"success"}
+
+### Fault injection: requires Hints__EnableDemoModes=true on the server
+POST {{baseUrl}}/api/rooms/{{room}}/hint
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"round":0,"mode":"validation"}
+
+### Provider timeout returns an explicitly labelled stored-state fallback
+POST {{baseUrl}}/api/rooms/{{room}}/hint
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"round":0,"mode":"timeout"}
+
+### Invalid mode returns 400, never changes storage
+POST {{baseUrl}}/api/rooms/{{room}}/hint
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"round":0,"mode":"invalid"}
+
+### Discover whether the server permits fault demonstrations
+GET {{baseUrl}}/api/rooms/hint-capabilities
+Authorization: Bearer {{token}}

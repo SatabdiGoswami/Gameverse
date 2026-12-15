@@ -32,6 +32,17 @@ public static class Endpoints
         rooms.MapPost("/{code}/start", (string code, ClaimsPrincipal user, GameService games) => games.Start(code, Auth.UserId(user)));
         rooms.MapPost("/{code}/answer", (string code, AnswerRequest request, ClaimsPrincipal user, GameService games) =>
             games.Answer(code, Auth.UserId(user), request));
+        rooms.MapPost("/{code}/hint", async (string code, HintRequest request, ClaimsPrincipal user, IHintService hints,
+            HttpContext context, CancellationToken cancellationToken) =>
+            TypedResults.Ok(await hints.Get(code, Auth.UserId(user), request, context.TraceIdentifier, cancellationToken)))
+            .WithName("GetRoomHint")
+            .WithSummary("Get an equal, read-only simulated hint from the stored current round")
+            .Produces<HintResponse>()
+            .Produces(StatusCodes.Status400BadRequest)
+            .Produces(StatusCodes.Status403Forbidden)
+            .Produces(StatusCodes.Status409Conflict);
+        rooms.MapGet("/hint-capabilities", (IConfiguration configuration) =>
+            TypedResults.Ok(new { simulated = true, demoModes = configuration.GetValue<bool>("Hints:EnableDemoModes") }));
         rooms.MapPost("/{code}/leave", async (string code, ClaimsPrincipal user, GameService games) =>
         {
             await games.Leave(code, Auth.UserId(user));
