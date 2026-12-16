@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+.answer-option.excluded{border-style:dashed;color:#a99bb6;background:#17131e}.answer-option.excluded .answer-text{text-decoration:line-through}.hint-exclusion{display:block;font-size:11px;color:#c4a5e8;margin-top:4px;text-decoration:none}.hint-result{padding:12px;border-left:3px solid #b18bff;background:#a477ff13;border-radius:4px}.hint-panel .error-banner{margin:12px 0 0}
+
 .arena-tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}.arena-tools small,.hint-panel>small{color:#b0a5c3;font-size:11px}.hint-panel{padding:14px;border:1px solid #49355e;border-radius:8px;margin:16px 0}.hint-panel select{background:#211b30;color:#e6dcf0;border:1px solid #49355e;padding:6px;border-radius:5px;margin-left:8px;max-width:100%}.hint-result{margin-top:12px;overflow-wrap:anywhere}.hint-result small{color:#b0a5c3}.hint-result p{font-size:12px}
 
 :root{font-family:Inter,"Segoe UI",Arial,sans-serif;color:#f3f1fb;background:#0e0d16;font-synthesis:none;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;color-scheme:dark;font-size:14px;font-weight:400}

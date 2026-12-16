@@ -8,8 +8,9 @@ The server owns deadlines and scoring. Highest total wins; ties share the win.
 Use three rounds for the presentation. Use two browser profiles for two players.
 
 In the arena, **Enable sound** opts into original synthesized cues; **Mute sound**
-turns them off. Visual states remain usable without audio. A hint rules out one
-wrong option without changing the game or stopping time. The same stored question
+turns them off. Visual states remain usable without audio. A hint gives a
+question-specific clue and rules out one wrong option without changing the game
+or stopping time. The same stored question
 produces the same clue for all players, including repeat requests and fallbacks.
 
 ## Assessment scope and ownership
@@ -98,10 +99,13 @@ Hint responses contain `round`, `excludedOption`, `text`, `fallback`, `mode`,
 and `requestId`. Example shape, not a captured result:
 
 ```json
-{"round":0,"excludedOption":0,"text":"Rule out option A. Compare the remaining three choices.","fallback":false,"mode":"success","requestId":"example-only"}
+{"round":0,"excludedOption":0,"text":"Think of the gas giant famous for its Great Red Spot.","fallback":false,"mode":"success","requestId":"example-only"}
 ```
 
-The current stored question determines the excluded option. The client cannot
+Clues are authored separately from answer explanations. All demo questions have
+clues; custom clues can be entered in Admin Studio. Missing clues are reported
+explicitly. Existing unmodified demo snapshots are supported without reseeding.
+The current stored question determines the clue and excluded option. The client cannot
 supply a correct answer, score or arbitrary game state to the hint provider.
 Hints require membership, an open current round and an unlocked answer. These
 conditions are checked again after provider processing.

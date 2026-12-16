@@ -30,6 +30,7 @@ public class Question
     public int CorrectIndex { get; set; }
     public string Difficulty { get; set; } = "Easy";
     public string Explanation { get; set; } = "";
+    public string Hint { get; set; } = "";
 }
 
 public class GameRoom
@@ -101,8 +102,8 @@ public record LoginRequest(string Email, string Password);
 public record CreateRoomRequest(int? CategoryId, int QuestionCount = 5, int SecondsPerQuestion = 20, string? Difficulty = null);
 public record AnswerRequest(int Round, int OptionIndex);
 public record CategoryRequest(string Name, string Description);
-public record QuestionRequest(int CategoryId, string Text, string[] Options, int CorrectIndex, string Difficulty, string Explanation);
-public record QuestionSnapshot(int Id, string Text, string[] Options, int CorrectIndex, string Difficulty, string Explanation);
+public record QuestionRequest(int CategoryId, string Text, string[] Options, int CorrectIndex, string Difficulty, string Explanation, string Hint = "");
+public record QuestionSnapshot(int Id, string Text, string[] Options, int CorrectIndex, string Difficulty, string Explanation, string Hint = "");
 public record PlayerView(Guid UserId, string Username, int Score, bool HasAnswered);
 public record QuestionView(string Text, string[] Options, string Difficulty, int? CorrectIndex, string? Explanation);
 public record RoomView(string Code, Guid HostId, string Status, string CategoryName, int Round, int TotalRounds,

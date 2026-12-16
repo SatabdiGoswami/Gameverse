@@ -58,8 +58,11 @@ public sealed class GameService(IDbContextFactory<GameDb> factory, IHubContext<G
             if (room.Submissions.Any(x => x.UserId == userId && x.Round == round))
                 throw new GameException("Your answer is locked; hints are no longer available.", 409);
             var question = Questions(room)[round];
+            var hint = QuestionHints.Find(question);
+            if (hint is null || QuestionHints.RevealsAnswer(hint, question.Options[question.CorrectIndex]))
+                throw new GameException("A clue is not available for this question. Ask an administrator to add a hint for future games.", 409);
             // Stable for every member and repeat request: never eliminate additional choices.
-            return new HintState(round, Enumerable.Range(0, 4).First(x => x != question.CorrectIndex));
+            return new HintState(round, Enumerable.Range(0, 4).First(x => x != question.CorrectIndex), hint);
         }
         finally { gate.Release(); }
     }
@@ -93,7 +96,8 @@ public sealed class GameService(IDbContextFactory<GameDb> factory, IHubContext<G
                 Code = code, HostId = userId, CategoryName = category?.Name ?? "Mixed universe",
                 SecondsPerQuestion = request.SecondsPerQuestion, CreatedAt = clock.GetUtcNow(),
                 QuestionsJson = JsonSerializer.Serialize(pool.Take(request.QuestionCount)
-                    .Select(x => new QuestionSnapshot(x.Id, x.Text, x.Options, x.CorrectIndex, x.Difficulty, x.Explanation))),
+                    .Select(x => new QuestionSnapshot(x.Id, x.Text, x.Options, x.CorrectIndex, x.Difficulty, x.Explanation, x.Hint))
+                    .Select(x => x with { Hint = QuestionHints.Find(x) ?? "" })),
                 Players = [new RoomPlayer { UserId = userId }]
             };
             db.Rooms.Add(room);

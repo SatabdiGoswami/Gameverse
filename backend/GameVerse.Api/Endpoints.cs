@@ -36,7 +36,7 @@ public static class Endpoints
             HttpContext context, CancellationToken cancellationToken) =>
             TypedResults.Ok(await hints.Get(code, Auth.UserId(user), request, context.TraceIdentifier, cancellationToken)))
             .WithName("GetRoomHint")
-            .WithSummary("Get an equal, read-only simulated hint from the stored current round")
+            .WithSummary("Get a question-specific clue and rule out one wrong option for the current round")
             .Produces<HintResponse>()
             .Produces(StatusCodes.Status400BadRequest)
             .Produces(StatusCodes.Status403Forbidden)
@@ -71,7 +71,7 @@ public static class Endpoints
             answers = await db.Submissions.CountAsync()
         });
         admin.MapGet("/questions", async (GameDb db) => await db.Questions.OrderBy(x => x.Id)
-            .Select(x => new { x.Id, x.CategoryId, x.Text, x.Options, x.CorrectIndex, x.Difficulty, x.Explanation }).ToListAsync());
+            .Select(x => new { x.Id, x.CategoryId, x.Text, x.Options, x.CorrectIndex, x.Difficulty, x.Explanation, x.Hint }).ToListAsync());
         admin.MapPost("/questions", async (QuestionRequest request, GameDb db) =>
         {
             await ValidateQuestion(request, db);
@@ -144,6 +144,10 @@ public static class Endpoints
             request.CorrectIndex is < 0 or > 3 || request.Difficulty is not ("Easy" or "Medium" or "Hard") ||
             request.Explanation is null || request.Explanation.Length > 1000)
             throw new GameException("Provide question text, four distinct options, a correct answer, and a valid difficulty.");
+        if (request.Hint is null || request.Hint.Length > 500)
+            throw new GameException("A hint must be at most 500 characters.");
+        if (!string.IsNullOrWhiteSpace(request.Hint) && QuestionHints.RevealsAnswer(request.Hint, request.Options[request.CorrectIndex]))
+            throw new GameException("Write a clue without including the correct answer or an option letter.");
         if (!await db.Categories.AnyAsync(x => x.Id == request.CategoryId)) throw new GameException("Select an existing category.");
     }
 
@@ -151,5 +155,6 @@ public static class Endpoints
     {
         q.CategoryId = request.CategoryId; q.Text = request.Text.Trim(); q.Options = request.Options.Select(x => x.Trim()).ToArray();
         q.CorrectIndex = request.CorrectIndex; q.Difficulty = request.Difficulty; q.Explanation = request.Explanation.Trim();
+        q.Hint = request.Hint.Trim();
     }
 }

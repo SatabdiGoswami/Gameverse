@@ -163,6 +163,10 @@ namespace GameVerse.Api.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("Hint")
+                        .IsRequired()
+                        .HasColumnType("text");
+
                     b.PrimitiveCollection<string[]>("Options")
                         .IsRequired()
                         .HasColumnType("text[]");

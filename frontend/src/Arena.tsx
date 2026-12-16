@@ -13,6 +13,7 @@ export function Arena({ initial, session, exit }: { initial: Room; session: Sess
   const [copied, setCopied] = useState(false);
   const [hint, setHint] = useState<Hint | null>(null);
   const [hintBusy, setHintBusy] = useState(false);
+  const [hintError, setHintError] = useState<{ round: number; text: string } | null>(null);
   const [hintMode, setHintMode] = useState('success');
   const [demoModes, setDemoModes] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -77,11 +78,17 @@ export function Arena({ initial, session, exit }: { initial: Room; session: Sess
   const winners = room.players.filter(x => x.score === room.players[0]?.score);
   const me = room.players.find(x => x.userId === session.user.id);
   const answered = room.selectedOption !== null;
+  const currentHint = room.status === 'Question' && remaining > 0 && hint?.round === room.round ? hint : null;
   async function requestHint() {
-    setHintBusy(true); setError(''); setHint(null);
+    setHintBusy(true); setHintError(null);
+    const signal = AbortSignal.timeout(5000);
     try {
-      setHint(await api<Hint>(`/rooms/${room.code}/hint`, session.token, 'POST', { round: room.round, mode: hintMode }));
-    } catch (e) { setError(errorMessage(e)); }
+      setHint(await api<Hint>(`/rooms/${room.code}/hint`, session.token, 'POST', { round: room.round, mode: hintMode }, signal));
+    } catch (e) {
+      setHintError({ round: room.round, text: signal.aborted
+        ? 'Hint request timed out. Try again while the question is open.'
+        : errorMessage(e) });
+    }
     finally { setHintBusy(false); }
   }
 
@@ -102,12 +109,14 @@ export function Arena({ initial, session, exit }: { initial: Room; session: Sess
             {demoModes && <label>Hint demonstration <select aria-label="Hint demonstration" value={hintMode} onChange={e => setHintMode(e.target.value)} disabled={hintBusy}>
               <option value="success">Success</option><option value="validation">Invalid provider output</option><option value="timeout">Provider timeout</option>
             </select></label>}</div>
-          <small>Simulated hints use stored game state. Everyone gets the same clue; the timer keeps running.</small>
-          {hint?.round === room.round && !answered && remaining > 0 && <div role="status" className="hint-result">
-            <strong>{hint.text}</strong><p>{hint.fallback ? `${hint.mode === 'timeout' ? 'Provider timed out' : 'Provider output rejected'} - using a validated local fallback.` : 'Simulated provider - not a live AI model.'}</p><small>Request ID: {hint.requestId}</small>
+          <small>Get a question-specific clue without revealing the answer. The timer keeps running.</small>
+          {hintBusy && <p role="status">Getting a hint for this question...</p>}
+          {hintError?.round === room.round && !answered && <div className="error-banner" role="alert">{hintError.text}</div>}
+          {currentHint && !answered && <div role="status" className="hint-result">
+            <strong>{currentHint.text}</strong><p>{currentHint.fallback ? `${currentHint.mode === 'timeout' ? 'Provider timed out' : 'Provider output rejected'} - using a validated local fallback.` : 'One wrong answer has been ruled out. Choose from the remaining three.'}</p><small>Request ID: {currentHint.requestId}</small>
           </div>}
         </div>}
-        <div className="answer-grid">{room.question.options.map((option, i) => <button key={i} className={`answer-option ${room.selectedOption === i ? 'chosen' : ''} ${room.question?.correctIndex === i ? 'correct' : ''} ${room.status === 'Reveal' && room.selectedOption === i && room.question?.correctIndex !== i ? 'incorrect' : ''}`} disabled={busy || answered || room.status !== 'Question' || remaining <= 0} onClick={() => void action('answer', { round: room.round, optionIndex: i })}><span className="answer-letter">{'ABCD'[i]}</span><span>{option}</span>{room.question?.correctIndex === i && <Check size={19} />}</button>)}</div>
+        <div className="answer-grid">{room.question.options.map((option, i) => <button key={i} className={`answer-option ${currentHint?.excludedOption === i ? 'excluded' : ''} ${room.selectedOption === i ? 'chosen' : ''} ${room.question?.correctIndex === i ? 'correct' : ''} ${room.status === 'Reveal' && room.selectedOption === i && room.question?.correctIndex !== i ? 'incorrect' : ''}`} disabled={busy || answered || room.status !== 'Question' || remaining <= 0 || currentHint?.excludedOption === i} onClick={() => void action('answer', { round: room.round, optionIndex: i })}><span className="answer-letter">{'ABCD'[i]}</span><span className="answer-text">{option}{currentHint?.excludedOption === i && <small className="hint-exclusion">Ruled out by hint</small>}</span>{room.question?.correctIndex === i && <Check size={19} />}</button>)}</div>
         <div className="answer-status" role="status">{room.status === 'Reveal' ? <><strong>{answered ? room.selectedOption === room.question.correctIndex ? 'Nailed it!' : 'A new fact for your next battle.' : "Time's up!"}</strong><p>{room.question.explanation}</p><small>{room.round + 1 === room.totalRounds ? 'Results' : 'Next question'} in {remaining}s</small></> : answered ? <><Check size={21} /><strong>Answer locked in.</strong><p>Keep your eyes on the leaderboard. Results are coming.</p></> : remaining === 0 ? 'Waiting for the server to reveal the answer...' : <p>Choose wisely. Answer quickly. You can only submit once.</p>}</div>
       </>}
       {room.status === 'Finished' && <div className="results-content"><div className="winner-emblem"><Trophy size={65} /></div><div className="eyebrow">BATTLE COMPLETE</div><h1>{room.players.length === 1 ? 'Practice makes progress.' : winners.some(x => x.userId === session.user.id) ? 'The arena is yours!' : 'What a battle.'}</h1><p>{room.players.length === 1 ? 'Your solo run is in the books.' : `${winners.map(x => x.username).join(' & ')} ${winners.length > 1 ? 'share the crown' : 'takes the crown'}.`}</p><div className="final-score"><span>YOUR FINAL SCORE</span><strong>{me?.score.toLocaleString()}</strong><span>POINTS</span></div><p>{room.totalRounds} rounds <span className="separator">/</span> {room.players.length} players <span className="separator">/</span> {room.categoryName}</p><button className="button primary" onClick={exit}>Back to the arena <Swords size={18} /></button></div>}

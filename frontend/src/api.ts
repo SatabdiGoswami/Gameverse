@@ -11,7 +11,7 @@ export interface Room {
   deadline: string | null; serverTime: string; selectedOption: number | null; players: Player[];
   question: { text: string; options: string[]; difficulty: string; correctIndex: number | null; explanation: string | null } | null;
 }
-export interface AdminQuestion { id: number; categoryId: number; text: string; options: string[]; correctIndex: number; difficulty: string; explanation: string }
+export interface AdminQuestion { id: number; categoryId: number; text: string; options: string[]; correctIndex: number; difficulty: string; explanation: string; hint: string }
 export interface Hint { round: number; excludedOption: number; text: string; fallback: boolean; mode: string; requestId: string }
 
 export function readSession(): Session | null {
@@ -28,8 +28,9 @@ export function readSession(): Session | null {
   return null;
 }
 
-export async function api<T>(path: string, token?: string, method = 'GET', body?: unknown): Promise<T> {
+export async function api<T>(path: string, token?: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`/api${path}`, {
+    signal,
     method, headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });

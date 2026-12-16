@@ -90,6 +90,8 @@ public class MultiplayerTests
                     Assert.Equal(response.Headers.GetValues("X-Request-Id").Single(), hint.GetProperty("requestId").GetString());
                     text ??= hint.GetProperty("text").GetString();
                     Assert.Equal(text, hint.GetProperty("text").GetString());
+                    Assert.Equal(snapshots[0].Hint, text);
+                    Assert.False(QuestionHints.RevealsAnswer(text!, snapshots[0].Options[snapshots[0].CorrectIndex]));
                     Assert.Equal(before, await StoredState(server));
                 }
             }
@@ -102,6 +104,88 @@ public class MultiplayerTests
             clock.Advance(20);
             Assert.Equal(HttpStatusCode.Conflict, (await rival.PostAsJsonAsync(path + "/hint", new { round = 0 })).StatusCode);
             Assert.Equal(locked, await StoredState(server));
+        });
+    }
+
+    [DatabaseFact]
+    public async Task Demo_hints_are_specific_and_work_for_snapshots_created_before_hints_existed()
+    {
+        await WithDatabase(async connection =>
+        {
+            await using var server = new TestServer(connection, new TestClock());
+            await Initialize(server);
+            using var host = await Register(server, "LegacyHints");
+            await using var db = await server.Services.GetRequiredService<IDbContextFactory<GameDb>>().CreateDbContextAsync();
+            var questions = await db.Questions.ToListAsync();
+            Assert.Equal(24, questions.Select(x => x.Hint).Distinct().Count());
+            foreach (var q in questions)
+            {
+                var legacy = new QuestionSnapshot(q.Id, q.Text, q.Options, q.CorrectIndex, q.Difficulty, q.Explanation);
+                Assert.False(string.IsNullOrWhiteSpace(q.Hint));
+                Assert.NotEqual(q.Explanation, q.Hint);
+                Assert.DoesNotContain("Rule out option", q.Hint);
+                Assert.False(QuestionHints.RevealsAnswer(q.Hint, q.Options[q.CorrectIndex]));
+                Assert.Equal(q.Hint, QuestionHints.Find(legacy));
+                Assert.Null(QuestionHints.Find(legacy with { Text = "A different question?" }));
+                Assert.Null(QuestionHints.Find(legacy with { Options = ["Changed", .. q.Options.Skip(1)] }));
+            }
+            var created = await host.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 3, 20));
+            created.EnsureSuccessStatusCode();
+            var room = (await created.Content.ReadFromJsonAsync<RoomView>())!;
+            var stored = await db.Rooms.SingleAsync(x => x.Code == room.Code);
+            var snapshots = JsonSerializer.Deserialize<List<QuestionSnapshot>>(stored.QuestionsJson)!;
+            stored.QuestionsJson = JsonSerializer.Serialize(snapshots.Select(x => new
+            {
+                x.Id, x.Text, x.Options, x.CorrectIndex, x.Difficulty, x.Explanation
+            }));
+            await db.SaveChangesAsync();
+            var path = $"/api/rooms/{room.Code}";
+            (await host.PostAsync(path + "/start", null)).EnsureSuccessStatusCode();
+            var response = await host.PostAsJsonAsync(path + "/hint", new { round = 0 });
+            response.EnsureSuccessStatusCode();
+            Assert.Equal(snapshots[0].Hint, (await response.Content.ReadFromJsonAsync<HintResponse>())!.Text);
+        });
+    }
+
+    [DatabaseFact]
+    public async Task Authored_hints_are_snapshotted_and_missing_clues_are_reported_without_revealing_answers()
+    {
+        await WithDatabase(async connection =>
+        {
+            await using var server = new TestServer(connection, new TestClock());
+            await Initialize(server);
+            using var host = await Register(server, "CustomHints");
+            const string clue = "Think about the underlying concept before choosing.";
+            await using var db = await server.Services.GetRequiredService<IDbContextFactory<GameDb>>().CreateDbContextAsync();
+            await db.Questions.ExecuteUpdateAsync(s => s.SetProperty(x => x.Hint, clue));
+            var created = await host.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 3, 20));
+            created.EnsureSuccessStatusCode();
+            var room = (await created.Content.ReadFromJsonAsync<RoomView>())!;
+            await db.Questions.ExecuteUpdateAsync(s => s.SetProperty(x => x.Hint, "An edited clue for future rooms."));
+            var path = $"/api/rooms/{room.Code}";
+            var started = await host.PostAsync(path + "/start", null);
+            started.EnsureSuccessStatusCode();
+            var question = (await started.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("question");
+            Assert.False(question.TryGetProperty("hint", out _));
+            Assert.Equal(JsonValueKind.Null, question.GetProperty("correctIndex").ValueKind);
+            Assert.Equal(JsonValueKind.Null, question.GetProperty("explanation").ValueKind);
+            var response = await host.PostAsJsonAsync(path + "/hint", new { round = 0 });
+            response.EnsureSuccessStatusCode();
+            Assert.Equal(clue, (await response.Content.ReadFromJsonAsync<HintResponse>())!.Text);
+
+            var stored = await db.Rooms.SingleAsync(x => x.Code == room.Code);
+            var snapshots = JsonSerializer.Deserialize<List<QuestionSnapshot>>(stored.QuestionsJson)!;
+            snapshots[0] = snapshots[0] with { Text = "Custom question without an authored clue?", Hint = "" };
+            stored.QuestionsJson = JsonSerializer.Serialize(snapshots);
+            await db.SaveChangesAsync();
+            var unavailable = await host.PostAsJsonAsync(path + "/hint", new { round = 0 });
+            Assert.Equal(HttpStatusCode.Conflict, unavailable.StatusCode);
+            Assert.Contains("A clue is not available", await unavailable.Content.ReadAsStringAsync());
+
+            snapshots[0] = snapshots[0] with { Hint = $"The answer is {snapshots[0].Options[snapshots[0].CorrectIndex]}." };
+            stored.QuestionsJson = JsonSerializer.Serialize(snapshots);
+            await db.SaveChangesAsync();
+            Assert.Equal(HttpStatusCode.Conflict, (await host.PostAsJsonAsync(path + "/hint", new { round = 0 })).StatusCode);
         });
     }
 
@@ -283,10 +367,14 @@ public class MultiplayerTests
             var categoryId = (await categoryResult.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
             var invalid = new QuestionRequest(categoryId, "Invalid?", ["A", "A", "C", "D"], 0, "Easy", "");
             Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/admin/questions", invalid)).StatusCode);
-            var question = invalid with { Text = "Which number is even?", Options = ["1", "2", "3", "5"], CorrectIndex = 1 };
+            var question = invalid with { Text = "Which number is even?", Options = ["1", "2", "3", "5"], CorrectIndex = 1, Hint = "Look for a number that can be split into equal pairs." };
+            foreach (var hint in new[] { "The answer is 2.", "Choose option B.", new string('x', 501) })
+                Assert.Equal(HttpStatusCode.BadRequest, (await admin.PostAsJsonAsync("/api/admin/questions", question with { Hint = hint })).StatusCode);
             var response = await admin.PostAsJsonAsync("/api/admin/questions", question);
             response.EnsureSuccessStatusCode();
             var questionId = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetInt32();
+            var bank = await admin.GetFromJsonAsync<JsonElement>("/api/admin/questions");
+            Assert.Equal(question.Hint, bank.EnumerateArray().Single(x => x.GetProperty("id").GetInt32() == questionId).GetProperty("hint").GetString());
             Assert.Equal(HttpStatusCode.Conflict, (await admin.DeleteAsync($"/api/admin/categories/{categoryId}")).StatusCode);
             (await admin.PutAsJsonAsync($"/api/admin/questions/{questionId}", question with { Explanation = "Two is divisible by two." })).EnsureSuccessStatusCode();
             var created = await admin.PostAsJsonAsync("/api/rooms/", new CreateRoomRequest(null, 3, 15));

@@ -3,6 +3,8 @@
 @room = REPLACE
 
 ### Requires a room member who has not answered round zero
+# Returns an authored question-specific clue, not the answer or reveal explanation.
+# Unchanged legacy demo questions are supported without reseeding.
 POST {{baseUrl}}/api/rooms/{{room}}/hint
 Authorization: Bearer {{token}}
 Content-Type: application/json

@@ -65,8 +65,8 @@ test('two real players complete a synchronized battle, reload and revisit result
         await expect(host.getByRole('button', { name: 'Enable sound', exact: true })).toHaveAttribute('aria-pressed', 'false');
         mutedCues = await host.evaluate(() => document.documentElement.dataset.audioCues);
       }
-      await host.locator('.answer-option').first().click();
-      await rival.locator('.answer-option').nth(1).click();
+      await host.locator('.answer-option:enabled').first().click();
+      await rival.locator('.answer-option:enabled').nth(1).click();
       await expect(host.getByText('Answer locked in.', { exact: true })).toBeVisible();
       await expect(host.locator('.answer-option').first()).toBeDisabled();
       await expect(host.getByRole('button', { name: 'Get hint', exact: true })).toBeDisabled();
@@ -106,6 +106,65 @@ test('mobile categories, accessible navigation and validation work without horiz
   await expect(page.getByRole('alert')).toContainText('Request ID:');
 });
 
+test('hint rules out one wrong answer and resets for the next question', async ({ page }) => {
+  await register(page, `e2e_hint_${Date.now().toString(36)}`);
+  await page.getByRole('button', { name: 'Create a room', exact: true }).click();
+  await page.getByLabel('Questions', { exact: true }).selectOption('3');
+  await page.getByLabel('Time per question').selectOption('20');
+  await page.getByRole('button', { name: 'Create room', exact: true }).click();
+  await page.getByRole('button', { name: 'Start solo practice', exact: true }).click();
+  const response = page.waitForResponse(r => r.url().endsWith('/hint'));
+  await page.getByRole('button', { name: 'Get hint', exact: true }).click();
+  const hint = await (await response).json();
+  expect(hint.text).not.toContain('Rule out option');
+  await expect(page.locator('.hint-result strong')).toHaveText(hint.text);
+  await expect(page.locator('.answer-option').nth(hint.excludedOption)).toBeDisabled();
+  await expect(page.locator('.answer-option.excluded')).toContainText('Ruled out by hint');
+  await expect(page.locator('.answer-option:enabled')).toHaveCount(3);
+  await page.getByRole('button', { name: 'Get hint', exact: true }).click();
+  await expect(page.locator('.hint-result strong')).toHaveText(hint.text);
+  await expect(page.locator('.answer-option.excluded')).toHaveCount(1);
+  await page.locator('.answer-option:enabled').first().click();
+  await expect(page.getByText('Answer locked in.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Get hint', exact: true })).toBeDisabled();
+  await expect(page.locator('.answer-option.correct')).toHaveCount(1);
+  const correctAnswer = await page.locator('.answer-option.correct .answer-text').innerText();
+  expect(hint.text.toLowerCase()).not.toContain(correctAnswer.toLowerCase());
+  await expect(page.locator('.answer-option').nth(hint.excludedOption)).not.toHaveClass(/correct/);
+  await expect(page.getByText('ROUND 2 / 3', { exact: true })).toBeVisible();
+  await expect(page.locator('.hint-result')).toBeHidden();
+  await expect(page.locator('.answer-option.excluded')).toHaveCount(0);
+  await expect(page.locator('.answer-option:enabled')).toHaveCount(4);
+});
+
+test('hint errors and stalled requests are visible beside the button and allow retry', async ({ page }) => {
+  await register(page, `e2e_retry_${Date.now().toString(36)}`);
+  await page.getByRole('button', { name: 'Create a room', exact: true }).click();
+  await page.getByLabel('Questions', { exact: true }).selectOption('3');
+  await page.getByLabel('Time per question').selectOption('20');
+  await page.getByRole('button', { name: 'Create room', exact: true }).click();
+  await page.getByRole('button', { name: 'Start solo practice', exact: true }).click();
+  await page.route('**/hint', route => route.fulfill({
+    status: 503, contentType: 'application/problem+json',
+    headers: { 'X-Request-Id': 'hint-retry-test' },
+    body: JSON.stringify({ detail: 'Hint service unavailable. Try again.' }),
+  }));
+  await page.getByRole('button', { name: 'Get hint', exact: true }).click();
+  await expect(page.locator('.hint-panel [role="alert"]')).toContainText('Hint service unavailable. Try again.');
+  await expect(page.locator('.hint-panel [role="alert"]')).toContainText('hint-retry-test');
+  await page.unroute('**/hint');
+  await page.route('**/hint', () => {});
+  await page.getByRole('button', { name: 'Get hint', exact: true }).click();
+  await expect(page.locator('.hint-panel [role="status"]')).toContainText('Getting a hint for this question...');
+  await expect(page.locator('.hint-panel [role="alert"]')).toContainText('Hint request timed out.');
+  await expect(page.locator('.answer-option:enabled')).toHaveCount(4);
+  await page.unroute('**/hint');
+  await page.getByRole('button', { name: 'Get hint', exact: true }).click();
+  await expect(page.locator('.hint-result')).toBeVisible();
+  await expect(page.locator('.hint-panel [role="alert"]')).toBeHidden();
+  await expect(page.locator('.answer-option:enabled')).toHaveCount(3);
+});
+
 test('simulated hint failures are labelled and recover without locking an answer', async ({ page }) => {
   await register(page, `e2e_hints_${Date.now().toString(36)}`);
   await page.getByRole('button', { name: 'Create a room', exact: true }).click();
@@ -119,7 +178,7 @@ test('simulated hint failures are labelled and recover without locking an answer
     await page.getByRole('button', { name: 'Get hint', exact: true }).click();
     await expect(page.locator('.hint-result')).toContainText('using a validated local fallback');
     await expect(page.locator('.hint-result')).toContainText('Request ID:');
-    await expect(page.locator('.answer-option').first()).toBeEnabled();
+    await expect(page.locator('.answer-option:enabled')).toHaveCount(3);
   }
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
@@ -146,11 +205,13 @@ test('administrator can manage categories and questions from the studio', async 
   await page.getByRole('button', { name: 'questions', exact: true }).click();
   await page.getByLabel('Category', { exact: true }).selectOption({ label: categoryName });
   await page.getByLabel('Question', { exact: true }).fill('Which browser test option is correct?');
+  await page.getByLabel('Hint', { exact: true }).fill('Think about the beginning of the alphabet.');
   for (const letter of ['A', 'B', 'C', 'D']) await page.getByLabel(`Option ${letter}`, { exact: true }).fill(`Choice ${letter}`);
   await page.getByRole('button', { name: 'Add question', exact: true }).click();
   const row = page.locator('.bank-row').filter({ hasText: 'Which browser test option is correct?' });
   await expect(row).toBeVisible();
   await row.getByRole('button', { name: /Edit question/ }).click();
+  await expect(page.getByLabel('Hint', { exact: true })).toHaveValue('Think about the beginning of the alphabet.');
   await page.getByLabel('Explanation', { exact: true }).fill('Updated by browser automation.');
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await expect(page.getByRole('status')).toContainText('Saved.');

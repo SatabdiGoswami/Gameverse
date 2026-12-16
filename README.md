@@ -326,8 +326,25 @@ framework binding errors can use standard HTTP error bodies.
 `POST /api/rooms/{code}/hint` accepts `{round, mode}`. `mode` defaults to `success`.
 The service reads the room's immutable PostgreSQL question snapshot, checks
 membership, current round, deadline and answer lock, and deterministically rules
-out one wrong option. Every player receives the same clue; repeats never remove
+out one wrong option alongside an authored, question-specific clue that does not
+name the answer. Every player receives the same clue; repeats never remove
 additional choices. Requests do not mutate answers, scores or timers.
+Click **Get hint** before answering to display the clue and cross out/disable
+the ruled-out choice. The other three choices remain selectable, and the hint
+resets for the next question. Loading and errors appear beside the button;
+requests time out after five seconds so a stalled request can be retried.
+
+All 24 demo questions include distinct clues. Older, unchanged demo questions and
+room snapshots also receive these clues without reseeding or overwriting content.
+For custom questions, enter **Hint** in Admin Studio (up to 500 characters).
+Hints are separate from explanations, which can reveal the answer only after the
+round. Literal correct answers and option-letter instructions are rejected in
+hints; authors should also review clues for indirect spoilers. New rooms snapshot
+the clue, so later edits cannot change an ongoing game's hint. A question without
+a supported clue reports that it is unavailable instead of inventing one.
+
+When updating an existing installation, apply the additive `AddQuestionHint`
+database migration before starting the updated API (`docker compose run --rm migrate`).
 
 `validation` simulates an invalid provider result; `timeout` exercises a real
 300 ms cancellation boundary. Both return the same safe clue with `fallback: true`

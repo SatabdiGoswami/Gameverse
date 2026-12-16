@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace GameVerse.Api;
 
 /// <summary>Requests a hint for the current round; fault modes require explicit server opt-in.</summary>
@@ -6,7 +8,17 @@ public sealed record HintRequest(int Round, string Mode = "success");
 /// <summary>A simulated, read-only hint derived from the room's stored question snapshot.</summary>
 public sealed record HintResponse(int Round, int ExcludedOption, string Text, bool Fallback, string Mode, string RequestId);
 
-public sealed record HintState(int Round, int ExcludedOption);
+public sealed record HintState(int Round, int ExcludedOption, string Text);
+
+public static class QuestionHints
+{
+    public static string? Find(QuestionSnapshot question) =>
+        string.IsNullOrWhiteSpace(question.Hint) ? DemoQuestions.FindHint(question) : question.Hint.Trim();
+
+    public static bool RevealsAnswer(string hint, string answer) =>
+        Regex.IsMatch(hint, $@"(?<!\w){Regex.Escape(answer.Trim())}(?!\w)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ||
+        Regex.IsMatch(hint, @"\b(?:option|answer|choice)\s+[A-D]\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+}
 
 public interface IHintService
 {
@@ -48,8 +60,6 @@ public sealed class HintService(GameService games, IConfiguration configuration,
         await games.ReadHintState(code, userId, request.Round, cancellationToken);
         logger.LogInformation("Request {RequestId} served simulated hint for round {Round}; mode {Mode}; fallback {Fallback}",
             requestId, state.Round, request.Mode, fallback);
-        return new HintResponse(state.Round, state.ExcludedOption,
-            $"Rule out option {"ABCD"[state.ExcludedOption]}. Compare the remaining three choices.",
-            fallback, request.Mode, requestId);
+        return new HintResponse(state.Round, state.ExcludedOption, state.Text, fallback, request.Mode, requestId);
     }
 }
